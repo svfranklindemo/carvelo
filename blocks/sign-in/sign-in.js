@@ -1,7 +1,24 @@
 import { normalizeAemPath } from "../../scripts/scripts.js";
 import { readBlockConfig } from "../../scripts/aem.js";
 import { dispatchCustomEvent } from "../../scripts/custom-events.js";
+import { fetchPlaceholders } from "../../scripts/placeholders.js";
 import { syncFormDataLayer, DEFAULT_FORM_FIELD_MAP, attachLiveFormSync, submitToWebhook, fetchButtonDataSheet } from "../../scripts/form-data-layer.js";
+
+const PROFILE_API_BASE_URL = "https://dsn.adobe.com/api/v2/profile/email";
+const REGISTERED_USER_KEY = "project_registered_user";
+
+// Registered-user field -> profile (XDM) path; matches DEFAULT_FORM_FIELD_MAP
+const PROFILE_FIELD_PATHS = {
+  firstName: "person.name.firstName",
+  lastName: "person.name.lastName",
+  email: "personalEmail.address",
+  phone: "mobilePhone.number",
+  streetAddress: "homeAddress.street1",
+  city: "homeAddress.city",
+  state: "homeAddress.state",
+  zipCode: "homeAddress.postalCode",
+  country: "homeAddress.country",
+};
 
 function applyButtonConfigToSubmitButton(block, config) {
   const submitButton = block.querySelector("form button[type='submit']");
@@ -165,6 +182,87 @@ function prefillEmail(form) {
 }
 
 /**
+ * Fetches the profile for an email from the Adobe Profile API
+ * @param {string} email - Email to look up
+ * @returns {Promise<object|null>} Profile entity, or null if not found
+ */
+async function checkProfileViaAPI(email) {
+  try {
+    // fetchPlaceholders lowercases keys: orgId -> orgid, sandboxName -> sandboxname
+    const { orgid, sandboxname } = await fetchPlaceholders();
+    if (!orgid || !sandboxname) {
+      console.warn("Profile API: orgId/sandboxName missing in placeholders");
+      return null;
+    }
+
+    const url = `${PROFILE_API_BASE_URL}/${encodeURIComponent(email)}`
+      + `?orgId=${encodeURIComponent(orgid)}&sandboxName=${encodeURIComponent(sandboxname)}`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      console.warn("Profile API request failed:", response.status);
+      return null;
+    }
+
+    const data = await response.json();
+    // A missing profile still returns status "success" with an empty result
+    const [profile] = Object.values(data?.result || {});
+    return data?.status === "success" && profile?.entity ? profile.entity : null;
+  } catch (error) {
+    console.error("Error checking profile via API:", error);
+    return null;
+  }
+}
+
+/**
+ * Mirrors the storage and data-layer writes done at registration for an existing profile
+ * @param {object} entity - Profile entity from the API
+ */
+function applyProfile(entity) {
+  const user = {};
+  Object.entries(PROFILE_FIELD_PATHS).forEach(([field, path]) => {
+    const value = path.split(".").reduce((node, key) => node?.[key], entity);
+    if (value) user[field] = value;
+  });
+  // identityMap is the source of truth for email
+  user.email = entity.identityMap?.email?.[0]?.id;
+  if (!user.email) return;
+
+  let stored = {};
+  try {
+    stored = JSON.parse(localStorage.getItem(REGISTERED_USER_KEY) || "{}");
+  } catch (e) {
+    // Ignore JSON parse errors
+  }
+  const base = stored.email?.toLowerCase() === user.email.toLowerCase() ? stored : {};
+  localStorage.setItem(REGISTERED_USER_KEY, JSON.stringify({
+    ...base,
+    ...user,
+    registeredAt: base.registeredAt || new Date().toISOString(),
+    userId: base.userId || generateUserId(),
+  }));
+  localStorage.setItem("com.adobe.reactor.dataElements.Profile - Email", user.email);
+  if (typeof window._satellite?.setVar === "function") {
+    window._satellite.setVar("Profile - Email", user.email);
+  }
+
+  if (typeof window.updateDataLayer === "function") {
+    const updates = { _demosystem4: { identification: { core: { email: user.email } } } };
+    Object.entries(PROFILE_FIELD_PATHS).forEach(([field, path]) => {
+      if (!user[field]) return;
+      const keys = path.split(".");
+      const last = keys.pop();
+      const parent = keys.reduce((node, key) => (node[key] = node[key] || {}), updates);
+      parent[last] = user[field];
+    });
+    window.updateDataLayer(updates);
+  }
+}
+
+function generateUserId() {
+  return `user_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+}
+
+/**
  * Attaches sign-in form submission handler
  * @param {HTMLElement} block - The sign-in block
  */
@@ -213,6 +311,9 @@ function attachSignInHandler(block) {
       passwordInput.focus();
       return;
     }
+
+    const profile = await checkProfileViaAPI(enteredEmail);
+    if (profile) applyProfile(profile);
 
     // Sign-in successful - Load user data from registration
     try {
